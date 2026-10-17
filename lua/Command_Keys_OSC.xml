@@ -1,0 +1,6 @@
+﻿<?xml version="1.0" encoding="UTF-8"?>
+<GMA3 DataVersion="2.4.2.2">
+    <UserPlugin Name="Command_Keys_OSC" Guid="B8 AE DE 23 32 77 0C 02 1B F9 BC F8 14 7C 17 39" Version="0.0.0.0">
+        <ComponentLua Name="main" FileName="Command_Keys_OSC.lua"/>
+    </UserPlugin>
+</GMA3>

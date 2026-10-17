@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MA3 X-Touch Bridge</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header><div><strong>MA3 · X-Touch Compact</strong><span id="connection">Connecting…</span></div>
+    <nav><button class="tab active" data-page="emulator">Controller emulator</button><button class="tab" data-page="settings">Settings</button></nav>
+  </header>
+  <main>
+    <section id="emulator" class="page active">
+      <div class="section-title"><h1>Controller emulator</h1></div>
+      <div class="surface">
+        <div class="channel-area">
+          <!-- Replaced the column-head and row wrappers with a clean grid container -->
+          <div id="channels"></div>
+        </div>
+        <aside class="master-column"><h2>Master</h2><div class="master-fader" id="master"></div></aside>
+        <aside class="right-area"><h2>Encoders</h2><div class="encoder-grid" id="right-encoders"></div>
+          <h2>Command buttons</h2>
+          <div id="specials" class="command-pad">
+            <button class="led-button shift-key" data-special="1">MA-SHIFT</button>
+            <div class="command-row">
+              <button class="led-button" data-special="2"><p><strong>Prev</strong> <em>[Step]</em></p><small>(Page−)</small></button>
+              <button class="led-button" data-special="3"><p><strong>Next</strong> <em>[Step]</em></p><small>(Page+)</small></button>
+            </div>
+            <div class="command-row">
+              <button class="led-button" data-special="4"><strong>Oops</strong><small>(Content)</small></button>
+              <button class="led-button" data-special="5"><strong>Store</strong><em>[Update]</em></button>
+            </div>
+            <div class="command-row">
+              <button class="led-button" data-special="6"><strong>Clear</strong></button>
+              <button class="led-button" data-special="7"><strong>Full</strong><small>(Menu)</small><em>[Controls]</em></button>
+            </div>
+            <p class="shift-hint">Bracketed actions are used while MA-SHIFT is held.</p>
+          </div>
+        </aside>
+      </div>
+    </section>
+    <section id="settings" class="page">
+      <h1>Settings</h1><div class="setting-card"><label for="touch-mode">Touch to select executor</label>
+        <select id="touch-mode"><option value="instant">Instant — select when touched</option><option value="no_move">No move — select on release if untouched by movement</option><option value="disabled">Disabled — no automatic selection</option></select>
+        <p>When multiple faders are touched together, selection is resolved when the last one is released.</p>
+      </div>
+      <div class="setting-card"><h2>OSC connection</h2>
+        <p>These are separate directions: the bridge sends to MA3's input port and listens locally for MA3 feedback.</p>
+        <label for="ma3-host">grandMA3 address</label><input id="ma3-host" type="text" maxlength="253" value="127.0.0.1">
+        <label for="ma3-input-port">MA3 OSC input port (bridge sends here)</label><input id="ma3-input-port" type="number" min="1" max="65535" value="9000">
+        <label for="feedback-port">Bridge feedback port (MA3 sends here)</label><input id="feedback-port" type="number" min="1" max="65535" value="9001">
+        <p>In grandMA3, enable OSC Input and Output. Use an input config line with port <span class="configured-input-port">9000</span>, Receive and Receive Command enabled. Use a separate output line with port <span class="configured-feedback-port">9001</span>, Send enabled, and destination IP 127.0.0.1 when both apps run on this PC. Keep the ports different.</p>
+        <p>At startup the bridge waits 2.5 seconds for feedback. If no OSC packets arrive, it disables OSC Output, waits 1 second, re-enables it, and restarts the configured feedback plugin. If no packets arrive within 3 more seconds, the UI reports an error and the MA-SHIFT LED lights. A feedback plugin or other OSC traffic must be active.</p>
+        <p id="osc-status">Checking OSC listener…</p>
+        <div class="osc-actions"><button id="osc-output-on">Enable OSC Output</button><button id="osc-output-off">Disable OSC Output</button></div>
+        <button id="rebind-osc-feedback">Reclaim feedback port</button>
+        <label for="osc-plugin-name">Feedback plugin name</label><input id="osc-plugin-name" type="text" maxlength="60" placeholder="Optional plugin pool name">
+        <button id="restart-osc-plugin">Restart feedback plugin</button><span id="osc-action-status"></span>
+        <p id="mode-info">Checking controller…</p>
+        <p><button id="save-settings">Save all settings</button><span id="save-status"></span></p>
+      </div>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

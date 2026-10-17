@@ -1,0 +1,491 @@
+// @ts-check
+
+const XTouch = require('./xtouch');
+const MA3 = require('./ma3');
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+
+let xt;
+try {
+    xt = new XTouch('X-TOUCH COMPACT');
+} catch (error) {
+    console.warn(`[X-Touch] ${error.message} Starting virtual controller for the web emulator.`);
+    xt = new XTouch('X-TOUCH COMPACT', { virtual: true });
+}
+// ==========================================
+// GLOBAL STATE
+// ==========================================
+let currentPage = 1;
+const storedSettings = (() => {
+    try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'settings.json'), 'utf8')) || {}; }
+    catch { return {}; }
+})();
+/** @type {'instant' | 'no_move' | 'disabled'} */
+let touchToSelect = ['instant', 'no_move', 'disabled'].includes(storedSettings.touchToSelect) ? storedSettings.touchToSelect : 'no_move';
+let ma3Host = typeof storedSettings.ma3Host === 'string' && storedSettings.ma3Host.trim() ? storedSettings.ma3Host.trim() : '127.0.0.1';
+const readPort = (value, fallback) => Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= 65535 ? Number(value) : fallback;
+let ma3InputPort = readPort(storedSettings.ma3InputPort, 9000);
+let feedbackPort = readPort(storedSettings.feedbackPort, 9001);
+let oscPluginName = typeof storedSettings.oscPluginName === 'string' ? storedSettings.oscPluginName : '';
+const ma3 = new MA3(ma3Host, ma3InputPort, feedbackPort);
+let isMaShift = false;
+let uiMaShiftLatched = false;
+let physicalMaShiftDown = false;
+let oscStartupState = 'waiting';
+
+function syncShiftLed() {
+    xt.special[1].setLed(oscStartupState === 'error' ? 'blink' : (isMaShift ? 'on' : 'off'));
+}
+
+const ma3Initialization = ma3.initialize().catch(err => {
+    console.error('[MA3] OSC startup failed:', err.message);
+});
+
+ma3.on('osc', () => {
+    if (oscStartupState === 'recovering') return;
+    if (oscStartupState !== 'receiving') {
+        oscStartupState = 'receiving';
+        syncShiftLed();
+    }
+});
+
+// Allow startup feedback time to arrive. If it does not, perform one recovery
+// attempt and report an error only if feedback is still absent three seconds later.
+(async () => {
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    await ma3Initialization;
+    if (ma3.receivedCount > 0) {
+        oscStartupState = 'receiving';
+        return;
+    }
+
+    oscStartupState = 'recovering';
+    console.warn('[MA3] No OSC feedback during startup; cycling OSC Output and restarting the feedback plugin.');
+    try { await ma3.configure(ma3Host, ma3InputPort, feedbackPort); }
+    catch (err) { console.warn('[MA3] Could not reclaim the feedback port during startup recovery:', err.message); }
+    if (/^[a-zA-Z0-9 _-]{1,60}$/.test(oscPluginName)) {
+        try { await ma3.restartPlugin(oscPluginName); }
+        catch (err) { console.warn('[MA3] Could not restart the feedback plugin:', err.message); }
+    } else {
+        console.warn('[MA3] No feedback plugin name is configured; skipping plugin restart.');
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    if (ma3.receivedCount > 0) {
+        oscStartupState = 'receiving';
+    } else {
+        oscStartupState = 'error';
+        console.error('[MA3] error: no OSC packets received after startup recovery.');
+    }
+    syncShiftLed();
+})();
+
+// Coordinate selection across overlapping fader touches.
+/** @type {Set<number>} */
+const activeFaderTouches = new Set();
+let instantSelectionMade = false;
+/** @type {number | null} */
+let noMoveSelectionCandidate = null;
+
+let grandMasterVal = 100;
+let speedMaster1Val = 50;
+
+function getUiState() {
+    return {
+        page: currentPage,
+        touchToSelect,
+        ma3Host,
+        ma3InputPort,
+        feedbackPort,
+        oscPluginName,
+        osc: {
+            listening: ma3.feedbackListening,
+            outputEnabled: ma3.outputEnabled,
+            error: oscStartupState === 'error',
+            status: oscStartupState,
+            receivedCount: ma3.receivedCount,
+            lastMessageAt: ma3.lastMessageAt,
+            lastAddress: ma3.lastAddress,
+            lastError: ma3.lastError
+        },
+        maShift: isMaShift,
+        virtual: xt.virtual,
+        faders: Object.fromEntries(Object.entries(xt.faders).map(([i, f]) => [i, { value: f.getValue(), touched: f.isTouched() }])),
+        encoders: Object.fromEntries(Object.entries(xt.encoders).map(([i, e]) => [i, { value: e.currentLedValue, mode: e.currentLedMode, led: e.button.ledMode, pressed: e.button.state }])),
+        buttons: Object.fromEntries(Object.entries(xt.chButtons).flatMap(([ch, row]) => Object.entries(row).map(([idx, b]) => [`${ch}-${idx}`, { led: b.ledMode, pressed: b.state }]))),
+        special: Object.fromEntries(Object.entries(xt.special).map(([i, b]) => [i, { led: b.ledMode, pressed: b.state }]))
+    };
+}
+
+// The small browser UI runs on the same process and talks to these endpoints.
+const WEB_ROOT = path.join(__dirname, 'web');
+const webServer = http.createServer((req, res) => {
+    const sendJson = (status, body) => {
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(body));
+    };
+    const url = new URL(req.url, 'http://localhost');
+    if (req.method === 'GET' && url.pathname === '/api/state') return sendJson(200, getUiState());
+    if (req.method === 'POST' && url.pathname === '/api/settings') {
+        let body = '';
+        req.on('data', chunk => { body += chunk; if (body.length > 4096) req.destroy(); });
+        req.on('end', async () => {
+            try {
+                const settings = JSON.parse(body);
+                const validPluginName = value => typeof value === 'string' && (value === '' || /^[a-zA-Z0-9 _-]{1,60}$/.test(value));
+                const hostOk = typeof settings.ma3Host === 'string' && /^[a-zA-Z0-9.-]{1,253}$/.test(settings.ma3Host.trim());
+                const portOk = value => Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= 65535;
+                if (!['instant', 'no_move', 'disabled'].includes(settings.touchToSelect) || !validPluginName(settings.oscPluginName) || !hostOk || !portOk(settings.ma3InputPort) || !portOk(settings.feedbackPort) || Number(settings.ma3InputPort) === Number(settings.feedbackPort)) return sendJson(400, { error: 'Invalid settings. OSC ports must differ.' });
+                const oscConfigChanged = ma3Host !== settings.ma3Host.trim() || ma3InputPort !== Number(settings.ma3InputPort) || feedbackPort !== Number(settings.feedbackPort);
+                touchToSelect = settings.touchToSelect;
+                oscPluginName = settings.oscPluginName.trim();
+                ma3Host = settings.ma3Host.trim();
+                ma3InputPort = Number(settings.ma3InputPort);
+                feedbackPort = Number(settings.feedbackPort);
+                await ma3Initialization;
+                if (oscConfigChanged || !ma3.feedbackListening) await ma3.configure(ma3Host, ma3InputPort, feedbackPort);
+                fs.writeFileSync(path.join(__dirname, 'settings.json'), JSON.stringify({ touchToSelect, ma3Host, ma3InputPort, feedbackPort, oscPluginName }, null, 2) + '\n');
+                sendJson(200, getUiState());
+            } catch (error) { sendJson(400, { error: error.message || 'Invalid JSON' }); }
+        });
+        return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/control') {
+        let body = '';
+        req.on('data', chunk => { body += chunk; if (body.length > 4096) req.destroy(); });
+        req.on('end', () => {
+            try {
+                const action = JSON.parse(body);
+                const n = Number(action.index);
+                let ok = false;
+                if (action.type === 'shift' && action.phase === 'toggle') {
+                    uiMaShiftLatched = !uiMaShiftLatched;
+                    isMaShift = uiMaShiftLatched || physicalMaShiftDown;
+                    syncShiftLed();
+                    ok = true;
+                } else if (action.type === 'fader' && Number.isInteger(n) && n >= 1 && n <= 9) {
+                    if (action.phase === 'touch') { xt.faders[n]._handleTouch(Boolean(action.pressed)); ok = true; }
+                    else if (action.phase === 'move') ok = xt.simulateFader(n, action.value);
+                } else if (action.type === 'channel' && Number.isInteger(n) && n >= 1 && n <= 8 && [1,2,3,4].includes(Number(action.button))) {
+                    ok = xt.simulateButton(xt.chButtons[n][Number(action.button)], Boolean(action.pressed));
+                } else if (action.type === 'special' && Number.isInteger(n) && n >= 1 && n <= 7) {
+                    ok = xt.simulateButton(xt.special[n], Boolean(action.pressed));
+                } else if (action.type === 'encoder' && Number.isInteger(n) && n >= 1 && n <= 16) {
+                    if (action.phase === 'turn' && [-1,1].includes(Number(action.direction))) ok = xt.simulateEncoder(n, Number(action.direction));
+                    else if (action.phase === 'press') ok = xt.simulateButton(xt.encoders[n].button, Boolean(action.pressed));
+                }
+                if (!ok) return sendJson(400, { error: 'Invalid control action' });
+                sendJson(200, getUiState());
+            } catch { sendJson(400, { error: 'Invalid JSON' }); }
+        });
+        return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/osc/action') {
+        let body = '';
+        req.on('data', chunk => { body += chunk; if (body.length > 4096) req.destroy(); });
+        req.on('end', async () => {
+            try {
+                const action = JSON.parse(body);
+                await ma3Initialization;
+                if (action.action === 'output' && typeof action.enabled === 'boolean') {
+                    await ma3.setOutputEnabled(action.enabled);
+                    return sendJson(200, getUiState());
+                }
+                if (action.action === 'rebind') {
+                    await ma3.configure(ma3Host, ma3InputPort, feedbackPort);
+                    return sendJson(200, getUiState());
+                }
+                if (action.action === 'restart-plugin' && /^[a-zA-Z0-9 _-]{1,60}$/.test(oscPluginName)) {
+                    await ma3.restartPlugin(oscPluginName);
+                    return sendJson(200, getUiState());
+                }
+                sendJson(400, { error: 'Set a plugin name or choose a valid OSC action.' });
+            } catch (error) { sendJson(400, { error: error.message || 'Invalid OSC action' }); }
+        });
+        return;
+    }
+    const requested = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+    if (req.method !== 'GET' || !['index.html', 'app.js', 'style.css'].includes(requested)) return sendJson(404, { error: 'Not found' });
+    const file = path.join(WEB_ROOT, requested);
+    const types = { 'index.html': 'text/html; charset=utf-8', 'app.js': 'text/javascript; charset=utf-8', 'style.css': 'text/css; charset=utf-8' };
+    fs.readFile(file, (err, data) => {
+        if (err) { res.writeHead(500); res.end('Web UI files unavailable'); return; }
+        res.writeHead(200, { 'Content-Type': types[requested], 'Cache-Control': 'no-store' });
+        res.end(data);
+    });
+});
+const webPort = Number(process.env.WEB_PORT || 3000);
+webServer.listen(webPort, '0.0.0.0', () => console.log(`[Web UI] http://localhost:${webPort}`));
+
+// Track live values for #401-#408 executor knobs so relative turns match MA3 state
+/** @type {Record<number, number>} */
+const execKnobValues = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0 };
+
+// Track LED state per executor so releasing a button restores its true state
+/** @type {Record<number, 'off' | 'on' | 'blink'>} */
+const execLedStates = {};
+
+// Row mapping: #1=40X (Top), #2=30X, #3=20X, #4=10X (Bottom)
+const ROW_OFFSET = { 1: 400, 2: 300, 3: 200, 4: 100 };
+const ROW_FROM_PREFIX = { 4: 1, 3: 2, 2: 3, 1: 4 };
+
+console.log('=== EVENTECH MA3 X-TOUCH BRIDGE ACTIVE ===');
+
+// ==========================================
+// 1. LEFT AREA: 8 EXECUTOR CHANNELS
+// ==========================================
+for (let ch = 1; ch <= 8; ch++) {
+    
+    // --- A. Motor Faders (#201 - #208) ---
+    const fader = xt.faders[ch];
+    const exec200 = 200 + ch;
+    let touchStartValue = fader.getValue();
+    let movedWhileTouched = false;
+
+    fader.on('change', (midiVal) => {
+        if (fader.isTouched() && midiVal !== touchStartValue) {
+            movedWhileTouched = true;
+        }
+
+        const percent = (midiVal / 127) * 100;
+        ma3.send(`/Page${currentPage}/Fader${exec200}`, percent);
+    });
+
+    fader.on('touch', (isTouched) => {
+        if (isTouched) {
+            touchStartValue = fader.getValue();
+            movedWhileTouched = false;
+            activeFaderTouches.add(exec200);
+
+            if (touchToSelect === 'instant' && !instantSelectionMade) {
+                ma3.cmd(`Select ${exec200}`);
+                instantSelectionMade = true;
+            }
+            return;
+        }
+
+        if (touchToSelect === 'no_move' && !movedWhileTouched) {
+            // The last eligible fader released in this overlapping touch group wins.
+            noMoveSelectionCandidate = exec200;
+        }
+        movedWhileTouched = false;
+        activeFaderTouches.delete(exec200);
+
+        // In no_move mode, wait for every currently touched fader to release
+        // so only one executor is selected for the whole group of touches.
+        if (activeFaderTouches.size === 0) {
+            if (touchToSelect === 'no_move' && noMoveSelectionCandidate !== null) {
+                ma3.cmd(`Select ${noMoveSelectionCandidate}`);
+            }
+            noMoveSelectionCandidate = null;
+            instantSelectionMade = false;
+        }
+    });
+
+    // --- B. Top Channel Encoders (#401 - #408) ---
+    const enc = xt.encoders[ch];
+    const exec400 = 400 + ch;
+    enc.setLedMode(2); // Fan mode
+
+    enc.on('turn', (dir) => {
+        const step = isMaShift ? dir * 5 : dir * 2;
+        execKnobValues[ch] = Math.max(0, Math.min(100, (execKnobValues[ch] || 0) + step));
+        
+        // Update both Fader and Encoder endpoints for #40X compatibility
+        ma3.send(`/Page${currentPage}/Fader${exec400}`, execKnobValues[ch]);
+        ma3.send(`/Page${currentPage}/Encoder${exec400}`, dir);
+        enc.setLedValue(Math.round((execKnobValues[ch] / 100) * 127));
+    });
+
+    // Encoder Push Button (#40X Key)
+    enc.button.on('raw_down', () => ma3.pressExecKey(currentPage, exec400, true));
+    enc.button.on('raw_up', () => ma3.pressExecKey(currentPage, exec400, false));
+
+    // --- C. 4 Flash/Exec Buttons per Channel (#40X, #30X, #20X, #10X) ---
+    for (let btnIdx = 1; btnIdx <= 4; btnIdx++) {
+        const button = xt.chButtons[ch][btnIdx];
+        const execNum = ROW_OFFSET[btnIdx] + ch;
+
+        button.on('raw_down', () => {
+            ma3.pressExecKey(currentPage, execNum, true);
+            button.setLed('on');
+        });
+
+        button.on('raw_up', () => {
+            ma3.pressExecKey(currentPage, execNum, false);
+            // Restore actual MA3 playback state LED when finger releases
+            button.setLed(execLedStates[execNum] || 'off');
+        });
+    }
+}
+
+// ==========================================
+// 2. MAIN / SELECTION AREA (Fader 9)
+// ==========================================
+const mainFader = xt.faders[9];
+
+mainFader.on('change', (midiVal) => {
+    const percent = Math.round((midiVal / 127) * 100);
+    ma3.cmd(`Master 1.1 At ${percent}`);
+});
+
+// ==========================================
+// 3. RIGHT TOP: 4 MA3 ENCODER WHEELS (Encoders 9 - 12)
+// ==========================================
+for (let i = 1; i <= 4; i++) {
+    const hwEncoderIndex = 8 + i;
+    const enc = xt.encoders[hwEncoderIndex];
+    enc.setLedMode(1);
+
+    enc.on('turn', (dir) => {
+        const step = isMaShift ? dir * 5 : dir;
+        ma3.sendEncoder(i, step);
+    });
+
+    enc.button.on('single', () => {
+        if (isMaShift) ma3.cmd(`Default Encoder ${i}`);
+    });
+}
+
+// ==========================================
+// 4. RIGHT MIDDLE: WIP MASTER ENCODERS (Encoders 13 - 16)
+// ==========================================
+
+// Encoder 14: Grand Master (Master 2.1)
+const gmEnc = xt.encoders[14];
+gmEnc.setLedMode(2);
+gmEnc.setLedValue(127);
+
+gmEnc.on('turn', (dir) => {
+    grandMasterVal = Math.max(0, Math.min(100, grandMasterVal + dir * 2));
+    ma3.cmd(`Master 2.1 At ${grandMasterVal}`);
+    gmEnc.setLedValue(Math.round((grandMasterVal / 100) * 127));
+});
+
+gmEnc.button.on('single', () => {
+    if (grandMasterVal > 0) {
+        grandMasterVal = 0;
+        gmEnc.button.setLed('blink');
+    } else {
+        grandMasterVal = 100;
+        gmEnc.button.setLed('off');
+    }
+    ma3.cmd(`Master 2.1 At ${grandMasterVal}`);
+    gmEnc.setLedValue(Math.round((grandMasterVal / 100) * 127));
+});
+
+// Encoder 13: Speed Master 1 (Master 3.1)
+const speedEnc = xt.encoders[13];
+speedEnc.setLedMode(0);
+
+speedEnc.on('turn', (dir) => {
+    speedMaster1Val = Math.max(0, Math.min(100, speedMaster1Val + dir));
+    ma3.cmd(`Master 3.1 At ${speedMaster1Val}`);
+    speedEnc.setLedValue(Math.round((speedMaster1Val / 100) * 127));
+});
+
+speedEnc.button.on('raw_down', () => {
+    ma3.cmd(`Learn Master 3.1`);
+});
+
+// ==========================================
+// 5. PROG AREA: SPECIAL BUTTONS (#1 - #7)
+// ==========================================
+
+// #1 - MA / SHIFT
+xt.special[1].on('raw_down', () => {
+    physicalMaShiftDown = true;
+    isMaShift = uiMaShiftLatched || physicalMaShiftDown;
+    syncShiftLed();
+});
+xt.special[1].on('raw_up', () => {
+    physicalMaShiftDown = false;
+    isMaShift = uiMaShiftLatched || physicalMaShiftDown;
+    syncShiftLed();
+});
+
+xt.special[1].on('single', () => ma3.cmd('Menu "CommandControl"'));
+
+// #2 - PREV
+xt.special[2].on('single', () => ma3.cmd(isMaShift ? 'Previous Step' : 'Previous'));
+xt.special[2].on('hold', () => ma3.cmd('Previous Page'));
+
+// #3 - NEXT
+xt.special[3].on('single', () => ma3.cmd(isMaShift ? 'Next Step' : 'Next'));
+xt.special[3].on('hold', () => ma3.cmd('Next Page'));
+
+// #4 - Oops
+xt.special[4].on('single', () => ma3.cmd('Oops'));
+xt.special[4].on('hold', () => ma3.cmd('Menu "OopsOverlay"'));
+
+// #5 - STORE
+xt.special[5].on('single', () => ma3.cmd(isMaShift ? 'Update' : 'Store'));
+xt.special[5].on('hold', () => ma3.cmd('Menu "StoreOverlay"'));
+
+// #6 - CLEAR
+xt.special[6].on('single', () => ma3.cmd('Clear'));
+xt.special[6].on('double', () => ma3.cmd('ClearActive'));
+xt.special[6].on('hold', () => ma3.cmd('ClearAll'));
+
+// #7 - FULL
+xt.special[7].on('single', () => ma3.cmd(isMaShift ? 'Menu "CommandControl"' : 'Full'));
+xt.special[7].on('hold', () => ma3.cmd('Menu "MenuSelector"'));
+
+// ==========================================
+// 6. INBOUND FEEDBACK & PAGE RECALL (MA3 -> X-TOUCH)
+// ==========================================
+
+// A. Page Sync from Lua Broadcaster
+ma3.on('page', (newPage) => {
+    if (currentPage !== newPage) {
+        currentPage = newPage;
+        console.log(`[MA3 Sync] Active Page is now Page ${currentPage}`);
+    }
+});
+
+// B. Command Key LEDs (Clear, Esc)
+ma3.on('key', (keyName, state) => {
+    const ledMode = state === 1 ? 'on' : 'off';
+    if (keyName === 'clear') xt.special[6].setLed(ledMode);
+    if (keyName === 'esc')   xt.special[4].setLed(ledMode);
+});
+
+// C. Recall Motor Faders (#201-#208) & Encoder Rings (#401-#408)
+ma3.on('exec_fader', (execNum, value) => {
+    const midiVal = Math.round((value / 100) * 127);
+
+    // Row 200 -> Motor Faders 1-8
+    if (execNum >= 201 && execNum <= 208) {
+        const ch = execNum - 200;
+        xt.faders[ch].setValue(midiVal);
+    }
+    // Row 400 -> Encoder Rings 1-8
+    else if (execNum >= 401 && execNum <= 408) {
+        const ch = execNum - 400;
+        execKnobValues[ch] = value;
+        xt.encoders[ch].setLedValue(midiVal);
+    }
+});
+
+// D. Recall Executor Button LEDs (#101-#408)
+ma3.on('exec_led', (execNum, state) => {
+    const prefix = Math.floor(execNum / 100); // 1, 2, 3, or 4
+    const ch = execNum % 100;                 // 1..8
+    const btnIdx = ROW_FROM_PREFIX[prefix];
+
+    if (ch >= 1 && ch <= 8 && btnIdx) {
+        /** @type {'off' | 'on' | 'blink'} */
+        const mode = state === 2 ? 'blink' : (state === 1 ? 'on' : 'off');
+        execLedStates[execNum] = mode;
+        xt.chButtons[ch][btnIdx].setLed(mode);
+    }
+});
+
+// E. Real-Time Master Fader Feedback
+ma3.on('master_feedback', (group, index, dataType, value) => {
+    if (dataType === 'FaderMaster' && group === 2 && index === 1) {
+        const midiVal = Math.round((value / 100) * 127);
+        xt.faders[9].setValue(midiVal);
+    }
+});
