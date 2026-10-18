@@ -3,16 +3,8 @@ local udp = socket.udp()
 -- Set this to the IP and Port your Node.js MA3 bridge is listening on (inPort)
 udp:setpeername("127.0.0.1", 9001)
 
--- local oscEntry = 2
-
--- local function sendKeyOSC(key, value)
---     local state = value == 1 and "T,1" or "F,0"
---     CmdIndirect('SendOSC ' .. oscEntry .. ' "/ma3/key/' .. key .. ',' .. state .. '"')
--- end
-
--- local function sendIntOSC(path, val)
---     CmdIndirect(string.format('SendOSC %d "%s,i,%d"', oscEntry, path, math.floor(val + 0.5)))
--- end
+local special_exec_nums = { 1, 2, 3, 4, 5 }
+local prev_special = {}
 
 -- Helper to pad strings to multiples of 4 bytes (required by OSC spec)
 local function align(str)
@@ -20,11 +12,34 @@ local function align(str)
     return str .. string.rep("\0", pad)
 end
 
+-- Automatically builds the Quickeys in the background so you don't have to
+local function setup_osc_quickeys()
+    -- Add any other hardkeys you want to press via OSC to this list
+    local keys_to_make = {
+        "STORE", "CLEAR", "ESC", "PLEASE", "AT", "THRU", "FIXTURE", "GROUP",
+        "UPDATE", "RECORD", "DELETE", "COPY", "MOVE", "ASSIGN", "FULL"
+    }
+    
+    -- Storing them out of the way so they don't clutter your main pools
+    local start_pool_id = 900 
+    
+    for i, keyName in ipairs(keys_to_make) do
+        local qk_id = start_pool_id + i
+        local qk_name = "OSC_" .. keyName
+        
+        -- Create the Quickey silently (/nc = no confirmation)
+        CmdIndirect('Store Quickey ' .. qk_id .. ' /nc')
+        -- Assign the name and the keyword command
+        CmdIndirect('Set Quickey ' .. qk_id .. ' Property "Name" "' .. qk_name .. '"')
+        CmdIndirect('Set Quickey ' .. qk_id .. ' Property "Code" "' .. keyName .. '"')
+    end
+end
+
 -- Pack an OSC message with a single Integer argument
 local function sendIntOSC_Silent(path, val)
     local address = align(path)
     local typeTag = align(",i")
-    
+
     -- Pack the integer as a 32-bit big-endian binary string
     local v = math.floor(val + 0.5)
     local b1 = math.floor(v / 16777216) % 256
@@ -32,7 +47,7 @@ local function sendIntOSC_Silent(path, val)
     local b3 = math.floor(v / 256) % 256
     local b4 = v % 256
     local arg = string.char(b1, b2, b3, b4)
-    
+
     local packet = address .. typeTag .. arg
     udp:send(packet)
 end
@@ -41,16 +56,14 @@ end
 local function sendStringOSC_Silent(path, val)
     local address = align(path)
     local typeTag = align(",s")
-    local arg = align(val)
-    
+    local arg = align(tostring(val or ""))
+
     local packet = address .. typeTag .. arg
     udp:send(packet)
 end
 
--- Update your original functions to use the silent UDP senders:
 local function sendKeyOSC(key, value)
     local state = value == 1 and "T,1" or "F,0"
-    -- Sending to your bridge node
     sendStringOSC_Silent("/ma3/key/" .. key, state)
 end
 
@@ -58,16 +71,112 @@ local function sendIntOSC(path, val)
     sendIntOSC_Silent(path, val)
 end
 
-
--- Dynamically read whatever fader token is assigned to the executor (Master, Speed, Rate, etc.)
-local function getExecValue(exec)
-    if not exec then return 0 end
-    local faderType = (exec.Fader and exec.Fader ~= "") and exec.Fader or "FaderMaster"
-    local val = exec:GetFader({ token = faderType, faderDisabled = false })
-    if not val then
-        val = exec:GetFader({ token = "FaderMaster", faderDisabled = false }) or 0
+-- Resolve SpecialExecutor handle via UserProfile tree first, fallback to ObjectList
+local function getSpecialExecutor(profile, num)
+    if profile then
+        local seContainer = profile.SpecialExecutors or profile[9]
+        if seContainer and seContainer[num] then
+            return seContainer[num]
+        end
     end
-    return val
+    local list = ObjectList("SpecialExecutor " .. tostring(num))
+    return list and list[1] or nil
+end
+
+-- Extract a clean display name for the assigned object
+local function getAssignedName(assigned)
+    if not assigned then return "" end
+    local name = assigned.Name or (assigned.Get and assigned:Get("Name")) or ""
+    local parent = assigned.Parent and assigned:Parent() or nil
+    if parent then
+        local parentName = parent.Name or (parent.Get and parent:Get("Name")) or ""
+        if (name == "Master" or name == "XFadeA" or name == "XFadeB") and parentName ~= "" then
+            return parentName .. " " .. name
+        end
+    end
+    return name
+end
+
+-- Read Width (1..5) and Height (1..4) of an executor (supports multi-row/multi-column handles)
+local function getExecSpan(exec)
+    if not exec then return 1, 1 end
+    local w = tonumber(exec.Width) or (exec.Get and tonumber(exec:Get("Width")))
+    local h = tonumber(exec.Height) or (exec.Get and tonumber(exec:Get("Height")))
+    if (not w or w < 1) and exec.Config then
+        w = tonumber(exec.Config.Width) or (exec.Config.Get and tonumber(exec.Config:Get("Width")))
+    end
+    if (not h or h < 1) and exec.Config then
+        h = tonumber(exec.Config.Height) or (exec.Config.Get and tonumber(exec.Config:Get("Height")))
+    end
+    return (w and w >= 1) and w or 1, (h and h >= 1) and h or 1
+end
+
+-- Dynamically read fader token or Master NormedValue (supports multi-row child handles)
+local function getExecValue(exec, rowExec)
+    if not exec then return 0 end
+    local assigned = exec.Object
+
+    -- 1. If a Master object is assigned (Grand, Selected, Speed, Playback), read NormedValue (0..100%)
+    if assigned and assigned.NormedValue ~= nil then
+        local normed = tonumber(assigned.NormedValue)
+        if not normed and Enums and Enums.Roles then
+            normed = tonumber(assigned:Get("NormedValue", Enums.Roles.Display))
+        end
+        if normed then
+            return normed
+        end
+    end
+
+    -- 2. Determine configured Fader/Encoder token from the specific row slot first, then base executor
+    local faderToken = nil
+    if rowExec then
+        if rowExec.Fader and rowExec.Fader ~= "" then
+            faderToken = rowExec.Fader
+        elseif rowExec.Encoder and rowExec.Encoder ~= "" and string.sub(rowExec.Encoder, 1, 5) == "Fader" then
+            faderToken = rowExec.Encoder
+        end
+    end
+    if not faderToken then
+        if exec.Fader and exec.Fader ~= "" then
+            faderToken = exec.Fader
+        elseif exec.Encoder and exec.Encoder ~= "" and string.sub(exec.Encoder, 1, 5) == "Fader" then
+            faderToken = exec.Encoder
+        end
+    end
+
+    local val = nil
+
+    -- 3. Try reading from the specific row handle (if different from base)
+    if rowExec and rowExec ~= exec and rowExec.GetFader then
+        if faderToken then
+            val = rowExec:GetFader({ token = faderToken })
+        end
+        if not val or val == 0 then
+            val = rowExec:GetFader({})
+        end
+    end
+
+    -- 4. Try reading from the base executor handle
+    if (not val or val == 0) and exec.GetFader then
+        if faderToken then
+            val = exec:GetFader({ token = faderToken })
+        end
+        if not val or val == 0 then
+            val = exec:GetFader({})
+        end
+    end
+
+    -- 5. Fallback: Query GetFader directly on the assigned target object (Sequence, Group, Master)
+    if (not val or val == 0) and assigned and assigned.GetFader then
+        if faderToken then
+            val = assigned:GetFader({ token = faderToken })
+        end
+        if not val or val == 0 then
+            val = assigned:GetFader({})
+        end
+    end
+
+    return val or 0
 end
 
 local function loop()
@@ -79,17 +188,17 @@ local function loop()
 
     -- The exact 32 executors on your X-Touch left side
     local exec_list = {
-        101,102,103,104,105,106,107,108,
-        201,202,203,204,205,206,207,208,
-        301,302,303,304,305,306,307,308,
-        401,402,403,404,405,406,407,408
+        101, 102, 103, 104, 105, 106, 107, 108,
+        201, 202, 203, 204, 205, 206, 207, 208,
+        301, 302, 303, 304, 305, 306, 307, 308,
+        401, 402, 403, 404, 405, 406, 407, 408
     }
 
     while GetVar(UserVars(), "OSC_BROADCASTER_RUNNING") == "1" do
         local profile = CurrentProfile()
         local cmd = CmdObj()
         local cmd_text = cmd.cmdtext or ""
-        
+
         local pageObj = CurrentExecPage()
         local current_page = pageObj and pageObj.no or 1
         local page_changed = (current_page ~= prev_page)
@@ -126,12 +235,71 @@ local function loop()
         end
 
         -- ==========================================
-        -- 3. EXECUTOR FADERS, KNOBS & BUTTON LEDS
+        -- 2b. SPECIAL EXECUTORS (1, 2, 3, 4, 5) - Name, Value & Text
         -- ==========================================
+        for _, num in ipairs(special_exec_nums) do
+            local special = getSpecialExecutor(profile, num)
+
+            if special then
+                local assigned = special.Object
+                local name = getAssignedName(assigned)
+                local value = assigned and math.floor(getExecValue(special) + 0.5) or 0
+                local text = (assigned and special.GetFaderText and special:GetFaderText({})) or tostring(value)
+
+                if full_refresh
+                    or not prev_special[num]
+                    or prev_special[num].name ~= name
+                    or prev_special[num].value ~= value
+                    or prev_special[num].text ~= text
+                then
+                    sendStringOSC_Silent("/ma3/special/" .. num .. "/name", name)
+                    sendIntOSC("/ma3/special/" .. num .. "/value", value)
+                    sendStringOSC_Silent("/ma3/special/" .. num .. "/text", text)
+
+                    prev_special[num] = { name = name, value = value, text = text }
+                end
+            end
+        end
+
+        -- ==========================================
+        -- 3. EXECUTOR FADERS, KNOBS & BUTTON LEDS (WITH MULTI-ROW SUPPORT)
+        -- ==========================================
+        local raw_execs = {}
+        local resolved_execs = {}
+
+        -- First pass: resolve multi-row (Height 1..4) and multi-column (Width 1..5) spans
         for _, execNum in ipairs(exec_list) do
-            local exec = GetExecutor(execNum)
+            local rawExec = GetExecutor(execNum)
+            raw_execs[execNum] = rawExec
+
+            if rawExec ~= nil and rawExec.Object ~= nil then
+                local baseRow = math.floor(execNum / 100) -- 1..4
+                local baseCol = execNum % 100             -- 1..8
+                local w, h = getExecSpan(rawExec)
+
+                for r = baseRow, math.min(4, baseRow + h - 1) do
+                    for c = baseCol, math.min(8, baseCol + w - 1) do
+                        local coveredExecNum = (r * 100) + c
+                        resolved_execs[coveredExecNum] = rawExec
+                    end
+                end
+            end
+        end
+
+        -- Second pass: broadcast LEDs and Fader/Encoder values for all 32 slots
+        for _, execNum in ipairs(exec_list) do
+            local rowExec = raw_execs[execNum]
+            local exec = resolved_execs[execNum] or rowExec
             local isPopulated = (exec ~= nil and exec.Object ~= nil)
-            local isOn = (isPopulated and exec.Object.IsRunningPlayback and exec.Object:IsRunningPlayback()) and true or false
+            local isOn = false
+
+            if isPopulated then
+                if exec.Object.IsRunningPlayback and exec.Object:IsRunningPlayback() then
+                    isOn = true
+                elseif exec.Object.IsRunningPlayback and exec.Object:IsRunningPlayback() then
+                    isOn = true
+                end
+            end
 
             -- LED State: 0 = Empty (Off), 1 = Populated & Off (Solid), 2 = Active Running (Blink)
             local ledState = 0
@@ -146,7 +314,7 @@ local function loop()
 
             -- Fader (#201-#208) and Encoder Knob (#401-#408) values
             if (execNum >= 201 and execNum <= 208) or (execNum >= 401 and execNum <= 408) then
-                local faderVal = isPopulated and math.floor(getExecValue(exec) + 0.5) or 0
+                local faderVal = isPopulated and math.floor(getExecValue(exec, rowExec) + 0.5) or 0
                 if full_refresh or prev_faders[execNum] ~= faderVal then
                     sendIntOSC("/ma3/exec/fader/" .. execNum, faderVal)
                     prev_faders[execNum] = faderVal
@@ -167,6 +335,20 @@ local function main(display_handle, argument)
         Printf("Command Key OSC Broadcaster: STOPPING")
     else
         SetVar(vars, "OSC_BROADCASTER_RUNNING", "1")
+        local profile = CurrentProfile()
+
+        setup_osc_quickeys()
+
+        for _, num in ipairs(special_exec_nums) do
+            local special = getSpecialExecutor(profile, num)
+            if special then
+                local assigned = special.Object
+                local name = getAssignedName(assigned)
+                local value = assigned and math.floor(getExecValue(special) + 0.5) or 0
+                Printf("Special Executor %d: Name='%s', Value=%d", num, name, value)
+            end
+        end
+
         Printf("Command Key OSC Broadcaster: STARTED")
         loop()
         Printf("Command Key OSC Broadcaster: STOPPED")

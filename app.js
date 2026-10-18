@@ -21,8 +21,8 @@ const storedSettings = (() => {
     try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'settings.json'), 'utf8')) || {}; }
     catch { return {}; }
 })();
-/** @type {'instant' | 'no_move' | 'disabled'} */
-let touchToSelect = ['instant', 'no_move', 'disabled'].includes(storedSettings.touchToSelect) ? storedSettings.touchToSelect : 'no_move';
+/** @type {'instant' | 'MA+' | 'no_move' | 'disabled'} */
+let touchToSelect = ['instant', 'MA+', 'no_move', 'disabled'].includes(storedSettings.touchToSelect) ? storedSettings.touchToSelect : 'no_move';
 let ma3Host = typeof storedSettings.ma3Host === 'string' && storedSettings.ma3Host.trim() ? storedSettings.ma3Host.trim() : '127.0.0.1';
 const readPort = (value, fallback) => Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= 65535 ? Number(value) : fallback;
 let ma3InputPort = readPort(storedSettings.ma3InputPort, 9000);
@@ -34,8 +34,36 @@ let uiMaShiftLatched = false;
 let physicalMaShiftDown = false;
 let oscStartupState = 'waiting';
 
-function syncShiftLed() {
-    xt.special[1].setLed(oscStartupState === 'error' ? 'blink' : (isMaShift ? 'on' : 'off'));
+// Track live values and names for Special Executors 1..5
+/** @type {Record<number, number>} */
+const specialExecValues = { 1: 100, 2: 100, 3: 50, 4: 50, 5: 100 };
+/** @type {Record<number, string>} */
+const specialExecNames = { 1: '', 2: '', 3: '', 4: '', 5: '' };
+
+// Map SpecialExecutor numbers (2..5) to Right-Middle Encoders (13..16)
+// SpecialExecutor 1 -> Main Fader (9)
+// SpecialExecutor 3 -> Encoder 13
+// SpecialExecutor 4 -> Encoder 14
+// SpecialExecutor 2 -> Encoder 15
+// SpecialExecutor 5 -> Encoder 16
+/** @type {Record<number, number>} */
+const SPECIAL_EXEC_TO_ENCODER = {
+    3: 13,
+    4: 14,
+    2: 15,
+    5: 16
+};
+
+// Helper to update an X-Touch encoder LED ring (0..100%)
+function updateSpecialEncoderRing(enc, val) {
+    const clamped = Math.max(0, Math.min(100, val));
+    if (clamped === 0) {
+        enc.setLedValue(0, true, true);
+    } else if (clamped === 100) {
+        enc.setLedValue(100, false, true);
+    } else {
+        enc.setLedValue(clamped, true, false);
+    }
 }
 
 const ma3Initialization = ma3.initialize().catch(err => {
@@ -46,7 +74,6 @@ ma3.on('osc', () => {
     if (oscStartupState === 'recovering') return;
     if (oscStartupState !== 'receiving') {
         oscStartupState = 'receiving';
-        syncShiftLed();
     }
 });
 
@@ -78,7 +105,6 @@ ma3.on('osc', () => {
         oscStartupState = 'error';
         console.error('[MA3] error: no OSC packets received after startup recovery.');
     }
-    syncShiftLed();
 })();
 
 // Coordinate selection across overlapping fader touches.
@@ -136,7 +162,7 @@ const webServer = http.createServer((req, res) => {
                 const validPluginName = value => typeof value === 'string' && (value === '' || /^[a-zA-Z0-9 _-]{1,60}$/.test(value));
                 const hostOk = typeof settings.ma3Host === 'string' && /^[a-zA-Z0-9.-]{1,253}$/.test(settings.ma3Host.trim());
                 const portOk = value => Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= 65535;
-                if (!['instant', 'no_move', 'disabled'].includes(settings.touchToSelect) || !validPluginName(settings.oscPluginName) || !hostOk || !portOk(settings.ma3InputPort) || !portOk(settings.feedbackPort) || Number(settings.ma3InputPort) === Number(settings.feedbackPort)) return sendJson(400, { error: 'Invalid settings. OSC ports must differ.' });
+                if (!['instant', 'MA+', 'no_move', 'disabled'].includes(settings.touchToSelect) || !validPluginName(settings.oscPluginName) || !hostOk || !portOk(settings.ma3InputPort) || !portOk(settings.feedbackPort) || Number(settings.ma3InputPort) === Number(settings.feedbackPort)) return sendJson(400, { error: 'Invalid settings. OSC ports must differ.' });
                 const oscConfigChanged = ma3Host !== settings.ma3Host.trim() || ma3InputPort !== Number(settings.ma3InputPort) || feedbackPort !== Number(settings.feedbackPort);
                 touchToSelect = settings.touchToSelect;
                 oscPluginName = settings.oscPluginName.trim();
@@ -162,7 +188,6 @@ const webServer = http.createServer((req, res) => {
                 if (action.type === 'shift' && action.phase === 'toggle') {
                     uiMaShiftLatched = !uiMaShiftLatched;
                     isMaShift = uiMaShiftLatched || physicalMaShiftDown;
-                    syncShiftLed();
                     ok = true;
                 } else if (action.type === 'fader' && Number.isInteger(n) && n >= 1 && n <= 9) {
                     if (action.phase === 'touch') { xt.faders[n]._handleTouch(Boolean(action.pressed)); ok = true; }
@@ -226,11 +251,11 @@ const execKnobValues = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0 };
 /** @type {Record<number, 'off' | 'on' | 'blink'>} */
 const execLedStates = {};
 
-// Row mapping: #1=40X (Top), #2=30X, #3=20X, #4=10X (Bottom)
-const ROW_OFFSET = { 1: 400, 2: 300, 3: 200, 4: 100 };
-const ROW_FROM_PREFIX = { 4: 1, 3: 2, 2: 3, 1: 4 };
+// Row mapping: #1=10X (Bottom), #2=20X, #3=30X, #4=40X (Top)
+const ROW_OFFSET = { 1: 100, 2: 200, 3: 300, 4: 400 };
+const ROW_FROM_PREFIX = { 1: 1, 2: 2, 3: 3, 4: 4 };
 
-console.log('=== EVENTECH MA3 X-TOUCH BRIDGE ACTIVE ===');
+console.log('=== MA3 X-TOUCH BRIDGE ACTIVE ===');
 
 // ==========================================
 // 1. LEFT AREA: 8 EXECUTOR CHANNELS
@@ -259,6 +284,10 @@ for (let ch = 1; ch <= 8; ch++) {
             activeFaderTouches.add(exec200);
 
             if (touchToSelect === 'instant' && !instantSelectionMade) {
+                ma3.cmd(`Select ${exec200}`);
+                instantSelectionMade = true;
+            }
+            if (touchToSelect === 'MA+' && isMaShift && !instantSelectionMade) {
                 ma3.cmd(`Select ${exec200}`);
                 instantSelectionMade = true;
             }
@@ -295,7 +324,6 @@ for (let ch = 1; ch <= 8; ch++) {
         // Update both Fader and Encoder endpoints for #40X compatibility
         ma3.send(`/Page${currentPage}/Fader${exec400}`, execKnobValues[ch]);
         ma3.send(`/Page${currentPage}/Encoder${exec400}`, dir);
-        enc.setLedValue(Math.round((execKnobValues[ch] / 100) * 127));
     });
 
     // Encoder Push Button (#40X Key)
@@ -321,13 +349,22 @@ for (let ch = 1; ch <= 8; ch++) {
 }
 
 // ==========================================
-// 2. MAIN / SELECTION AREA (Fader 9)
+// 2. MAIN / SELECTION AREA: Fader 9 -> SpecialExecutor 1
 // ==========================================
 const mainFader = xt.faders[9];
 
+mainFader.on('touch', (isTouched) => {
+    if (isTouched) {
+        activeFaderTouches.add(209);
+        return;
+    }
+    activeFaderTouches.delete(209);
+});
+
 mainFader.on('change', (midiVal) => {
     const percent = Math.round((midiVal / 127) * 100);
-    ma3.cmd(`Master 1.1 At ${percent}`);
+    specialExecValues[1] = percent;
+    ma3.setSpecialExec(1, percent);
 });
 
 // ==========================================
@@ -349,45 +386,32 @@ for (let i = 1; i <= 4; i++) {
 }
 
 // ==========================================
-// 4. RIGHT MIDDLE: WIP MASTER ENCODERS (Encoders 13 - 16)
+// 4. RIGHT MIDDLE: SPECIAL EXECUTOR ENCODERS (Encoders 13 - 16)
+//    Encoder 13 -> SpecialExecutor 3
+//    Encoder 14 -> SpecialExecutor 4
+//    Encoder 15 -> SpecialExecutor 2
+//    Encoder 16 -> SpecialExecutor 5
 // ==========================================
+for (const [seStr, hwEncIdx] of Object.entries(SPECIAL_EXEC_TO_ENCODER)) {
+    const seNum = Number(seStr);
+    const enc = xt.encoders[hwEncIdx];
+    const initVal = specialExecValues[seNum] ?? 0;
 
-// Encoder 14: Grand Master (Master 2.1)
-const gmEnc = xt.encoders[14];
-gmEnc.setLedMode(2);
-gmEnc.setLedValue(127);
+    enc.setLedMode(2); // Fan mode
+    enc.setEncValue(initVal);
+    updateSpecialEncoderRing(enc, initVal);
 
-gmEnc.on('turn', (dir) => {
-    grandMasterVal = Math.max(0, Math.min(100, grandMasterVal + dir * 2));
-    ma3.cmd(`Master 2.1 At ${grandMasterVal}`);
-    gmEnc.setLedValue(Math.round((grandMasterVal / 100) * 127));
-});
+    enc.on('turn', (dir) => {
+        const step = isMaShift ? dir * 5 : dir * 2;
+        specialExecValues[seNum] = Math.max(0, Math.min(100, (specialExecValues[seNum] || 0) + step));
+        updateSpecialEncoderRing(enc, specialExecValues[seNum]);
+        ma3.setSpecialExec(seNum, specialExecValues[seNum]);
+    });
 
-gmEnc.button.on('single', () => {
-    if (grandMasterVal > 0) {
-        grandMasterVal = 0;
-        gmEnc.button.setLed('blink');
-    } else {
-        grandMasterVal = 100;
-        gmEnc.button.setLed('off');
-    }
-    ma3.cmd(`Master 2.1 At ${grandMasterVal}`);
-    gmEnc.setLedValue(Math.round((grandMasterVal / 100) * 127));
-});
-
-// Encoder 13: Speed Master 1 (Master 3.1)
-const speedEnc = xt.encoders[13];
-speedEnc.setLedMode(0);
-
-speedEnc.on('turn', (dir) => {
-    speedMaster1Val = Math.max(0, Math.min(100, speedMaster1Val + dir));
-    ma3.cmd(`Master 3.1 At ${speedMaster1Val}`);
-    speedEnc.setLedValue(Math.round((speedMaster1Val / 100) * 127));
-});
-
-speedEnc.button.on('raw_down', () => {
-    ma3.cmd(`Learn Master 3.1`);
-});
+    enc.button.on('raw_down', () => {
+        ma3.pressSpecialExec(seNum);
+    });
+}
 
 // ==========================================
 // 5. PROG AREA: SPECIAL BUTTONS (#1 - #7)
@@ -395,14 +419,14 @@ speedEnc.button.on('raw_down', () => {
 
 // #1 - MA / SHIFT
 xt.special[1].on('raw_down', () => {
+    console.log('[MA3 Shift] Pressed');
     physicalMaShiftDown = true;
     isMaShift = uiMaShiftLatched || physicalMaShiftDown;
-    syncShiftLed();
 });
 xt.special[1].on('raw_up', () => {
+    console.log('[MA3 Shift] Released');
     physicalMaShiftDown = false;
     isMaShift = uiMaShiftLatched || physicalMaShiftDown;
-    syncShiftLed();
 });
 
 xt.special[1].on('single', () => ma3.cmd('Menu "CommandControl"'));
@@ -416,16 +440,17 @@ xt.special[3].on('single', () => ma3.cmd(isMaShift ? 'Next Step' : 'Next'));
 xt.special[3].on('hold', () => ma3.cmd('Next Page'));
 
 // #4 - Oops
-xt.special[4].on('single', () => ma3.cmd('Oops'));
+xt.special[4].on('single', () => {if(isMaShift) {ma3.cmd('Oops')} else {ma3.pressHardkey("ESC")}});
 xt.special[4].on('hold', () => ma3.cmd('Menu "OopsOverlay"'));
 
 // #5 - STORE
-xt.special[5].on('single', () => ma3.cmd(isMaShift ? 'Update' : 'Store'));
+xt.special[5].on('single', () => ma3.pressHardkey(isMaShift ? 'UPDATE' : 'STORE'));
 xt.special[5].on('hold', () => ma3.cmd('Menu "StoreOverlay"'));
 
 // #6 - CLEAR
-xt.special[6].on('single', () => ma3.cmd('Clear'));
+xt.special[6].on('single', () => {if(isMaShift) {ma3.pressHardkey("ESC")} else {ma3.cmd('ClearActive')}});
 xt.special[6].on('double', () => ma3.cmd('ClearActive'));
+xt.special[6].on('triple', () => ma3.cmd('ClearAll'));
 xt.special[6].on('hold', () => ma3.cmd('ClearAll'));
 
 // #7 - FULL
@@ -448,7 +473,6 @@ ma3.on('page', (newPage) => {
 ma3.on('key', (keyName, state) => {
     const ledMode = state === 1 ? 'on' : 'off';
     if (keyName === 'clear') xt.special[6].setLed(ledMode);
-    if (keyName === 'esc')   xt.special[4].setLed(ledMode);
 });
 
 // C. Recall Motor Faders (#201-#208) & Encoder Rings (#401-#408)
@@ -458,13 +482,15 @@ ma3.on('exec_fader', (execNum, value) => {
     // Row 200 -> Motor Faders 1-8
     if (execNum >= 201 && execNum <= 208) {
         const ch = execNum - 200;
-        xt.faders[ch].setValue(midiVal);
+        if (!xt.faders[ch].isTouched()) {
+            xt.faders[ch].setValue(midiVal);
+        }
     }
     // Row 400 -> Encoder Rings 1-8
     else if (execNum >= 401 && execNum <= 408) {
         const ch = execNum - 400;
         execKnobValues[ch] = value;
-        xt.encoders[ch].setLedValue(midiVal);
+        xt.encoders[ch].setLedValue(Math.max(0, Math.min(100, value)));
     }
 });
 
@@ -482,10 +508,27 @@ ma3.on('exec_led', (execNum, state) => {
     }
 });
 
-// E. Real-Time Master Fader Feedback
-ma3.on('master_feedback', (group, index, dataType, value) => {
-    if (dataType === 'FaderMaster' && group === 2 && index === 1) {
-        const midiVal = Math.round((value / 100) * 127);
-        xt.faders[9].setValue(midiVal);
+// E. Real-Time Special Executor Feedback (1 -> Main Fader 9; 2,3,4,5 -> Encoders 15,13,14,16)
+ma3.on('special_value', (specialNum, value) => {
+    const clamped = Math.max(0, Math.min(100, value));
+    specialExecValues[specialNum] = clamped;
+
+    // SpecialExecutor 1 -> Main Fader 9
+    if (specialNum === 1) {
+        if (!mainFader.isTouched()) {
+            const midiVal = Math.round((clamped / 100) * 127);
+            mainFader.setValue(midiVal);
+        }
+        return;
     }
+
+    // SpecialExecutors 2, 3, 4, 5 -> Encoders 15, 13, 14, 16
+    const hwEncIdx = SPECIAL_EXEC_TO_ENCODER[specialNum];
+    if (hwEncIdx && xt.encoders[hwEncIdx]) {
+        updateSpecialEncoderRing(xt.encoders[hwEncIdx], clamped);
+    }
+});
+
+ma3.on('special_name', (specialNum, name) => {
+    specialExecNames[specialNum] = name;
 });

@@ -24,11 +24,11 @@ function build() {
       <span class="ch-number">CH ${ch}</span>
       ${encoderMarkup(ch)}
       <button class="led-button encoder-push" data-encoder-push="${ch}">Push</button>
-      ${btn(1)}
-      ${btn(2)}
-      ${btn(3)}
-      ${faderMarkup(ch, `Channel ${ch}`)}
       ${btn(4)}
+      ${btn(3)}
+      ${btn(2)}
+      ${faderMarkup(ch, `Channel ${ch}`)}
+      ${btn(1)}
     `;
     channels.append(col);
   }
@@ -72,7 +72,7 @@ function refresh() {
     oscStatus.textContent+=state.osc.outputEnabled===null?' · OSC Output state not confirmed':` · OSC Output last commanded ${state.osc.outputEnabled?'on':'off'}`;
     document.querySelector('#specials').classList.toggle('shift-active',Boolean(state.maShift));
     for(const [i,f] of Object.entries(state.faders)){const input=document.querySelector(`[data-fader="${i}"]`);if(input&&document.activeElement!==input)input.value=f.value;const out=document.querySelector(`#fval-${i}`);if(out)out.textContent=`${Math.round(f.value/127*100)}%`;}
-    for(const [i,e] of Object.entries(state.encoders)){const val=document.querySelector(`#eval-${i}`);if(val)val.textContent=Math.round(e.value/127*100);const push=document.querySelector(`.encoder-card:nth-child(${i-8}) .led-button`);const channelPush=document.querySelector(`[data-encoder-push="${i}"]`);const ledClass=`led-button ${e.led==='on'?'on':e.led==='blink'?'blink':''} ${e.pressed?'pressed':''}`;if(push)push.className=ledClass;if(channelPush)channelPush.className=`${ledClass} encoder-push`;}
+    for(const [i,e] of Object.entries(state.encoders)){const val=document.querySelector(`#eval-${i}`);if(val)val.textContent=Math.round(e.value);const push=document.querySelector(`.encoder-card:nth-child(${i-8}) .led-button`);const channelPush=document.querySelector(`[data-encoder-push="${i}"]`);const ledClass=`led-button ${e.led==='on'?'on':e.led==='blink'?'blink':''} ${e.pressed?'pressed':''}`;if(push)push.className=ledClass;if(channelPush)channelPush.className=`${ledClass} encoder-push`;}
     for(const [key,b] of Object.entries(state.buttons)){const el=document.querySelector(`[data-channel="${key.split('-')[0]}"][data-button="${key.split('-')[1]}"]`);if(el)el.className=`led-button ${b.led==='on'?'on':b.led==='blink'?'blink':''}`;}
     for(const [i,b] of Object.entries(state.special)){const el=document.querySelector(`[data-special="${i}"]`);if(el)el.className=`led-button ${b.led==='on'?'on':b.led==='blink'?'blink':''}`;}
   }).catch(()=>{document.querySelector('#connection').textContent='Bridge unavailable';});
