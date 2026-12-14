@@ -175,7 +175,7 @@ class MA3 extends EventEmitter {
     await this.client.send("/cmd", `Plugin "${name}"`);
   }
 
-   /**
+  /**
    * Parse incoming custom OSC paths matching your Lua script.
    * @private
    * @param {string} address
@@ -221,6 +221,24 @@ class MA3 extends EventEmitter {
       return;
     }
 
+    // 4b. Executor Slot Key Function (/ma3/exec/key/<execNum>)
+    const execKeyFuncMatch = address.match(/^\/ma3\/exec\/key\/(\d+)$/);
+    if (execKeyFuncMatch) {
+      const execNum = parseInt(execKeyFuncMatch[1], 10);
+      const keyFunc = typeof args[0] === "string" ? args[0] : "Empty";
+      this.emit("exec_key", execNum, keyFunc);
+      return;
+    }
+
+    // 4c. Executor Selectable Flag (/ma3/exec/selectable/<execNum>)
+    const execSelectableMatch = address.match(/^\/ma3\/exec\/selectable\/(\d+)$/);
+    if (execSelectableMatch) {
+      const execNum = parseInt(execSelectableMatch[1], 10);
+      const canSelect = typeof args[0] === "number" ? args[0] === 1 : false;
+      this.emit("exec_selectable", execNum, canSelect);
+      return;
+    }
+
     // 5. Special Executors (/ma3/special/<num>/value, /name, /text)
     const specialValMatch = address.match(/^\/ma3\/special\/(\d+)\/value$/);
     if (specialValMatch) {
@@ -258,9 +276,8 @@ class MA3 extends EventEmitter {
     }
   }
 
-/**
+  /**
    * Dynamically set the level (0-100%) of whatever object is assigned to SpecialExecutor <specialNum>.
-   * Handles both Master objects (Grand, Selected, Speed, Playback) and Sequences/Groups.
    * @param {number} specialNum (1..5)
    * @param {number} value (0..100)
    */
@@ -279,8 +296,10 @@ class MA3 extends EventEmitter {
   }
 
   /**
-   * Trigger the button action assigned to SpecialExecutor <specialNum>
-   * (uses its configured Key function, or falls back to Learn for SpeedMasters / Toggle for others).
+   * Trigger the encoder push button action assigned to SpecialExecutor <specialNum>:
+   * - SpeedMaster: executes LearnSpeed (tap tempo) unless s.Key is a dedicated speed function.
+   * - Black (or GrandMaster Master 2.1): toggles between Black On and Black Off on each press.
+   * - Highlight / Solo / other Masters & Sequences: executes s.Key or Toggle.
    * @param {number} specialNum (1..5)
    */
   pressSpecialExec(specialNum) {
@@ -288,10 +307,39 @@ class MA3 extends EventEmitter {
       `local p=CurrentProfile()`,
       `local s=(p and (p.SpecialExecutors or p[9]) and (p.SpecialExecutors or p[9])[${specialNum}]) or (ObjectList('SpecialExecutor ${specialNum}') or {})[1]`,
       `if s and s.Object then`,
-      `local o=s.Object; local k=s.Key or ''`,
-      `if k~='' then Cmd(k..' '..o:ToAddr())`,
-      `elseif o:GetClass()=='MasterSpeed' or (o:Parent() and o:Parent().Name=='Speed') then Cmd('Learn '..o:ToAddr())`,
-      `else Cmd('Toggle '..o:ToAddr()) end`,
+      `local o=s.Object; local addr=o:ToAddr(); local k=s.Key or ''`,
+      `local pName=(o.Parent and o:Parent() and o:Parent().Name) or ''`,
+      `local isSpeed=(o:GetClass()=='MasterSpeed' or pName=='Speed')`,
+      `local isGM=(pName=='Grand' and o.Name=='Master')`,
+      `if isSpeed then`,
+      `if k=='LearnSpeed' or k=='Learn' or k=='DoubleSpeed' or k=='HalfSpeed' or k=='Speed1' or k=='Pause' then Cmd(k..' '..addr)`,
+      `else Cmd('LearnSpeed '..addr) end`,
+      `elseif k=='Black' or (isGM and (k=='' or k=='Toggle')) then`,
+      `local v=UserVars(); local vn='SE_BLACK_${specialNum}'`,
+      `if GetVar(v,vn)=='1' then SetVar(v,vn,'0'); Cmd('Black Off '..addr)`,
+      `else SetVar(v,vn,'1'); Cmd('Black On '..addr) end`,
+      `elseif k~='' and k~='Empty' and k~='None' then Cmd(k..' '..addr)`,
+      `else Cmd('Toggle '..addr) end`,
+      `end`,
+    ].join(" ");
+    this.cmd(`Lua "${lua}"`);
+  }
+
+  /**
+   * Safely select an executor only if its assigned object (or multi-row base object) is selectable
+   * (Sequence, Timecode, Timer), preventing "Illegal object: Select Executor 20X" on Group Masters.
+   * @param {number} execNum
+   */
+  selectExec(execNum) {
+    const col = execNum % 100;
+    const lua = [
+      `local e=GetExecutor(${execNum})`,
+      `if not (e and e.Object) then`,
+      `for r=1,4 do local b=GetExecutor(r*100+${col}); if b and b.Object then e=b; break end end`,
+      `end`,
+      `if e and e.Object then`,
+      `local c=e.Object:GetClass()`,
+      `if c=='Sequence' or c=='Timecode' or c=='Timer' then Cmd('Select '..e.Object:ToAddr()) end`,
       `end`,
     ].join(" ");
     this.cmd(`Lua "${lua}"`);

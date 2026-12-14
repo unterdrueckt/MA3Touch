@@ -34,6 +34,10 @@ let uiMaShiftLatched = false;
 let physicalMaShiftDown = false;
 let oscStartupState = 'waiting';
 
+// Set to false so holding a "Black" button shows 0% in the UI/Encoder ring WITHOUT moving the physical motor fader
+// (or set to true if you want the physical X-Touch motor fader to also slam to 0% while Black is held)
+const MOVE_MOTOR_FADER_ON_BLACK = false;
+
 // Track live values and names for Special Executors 1..5
 /** @type {Record<number, number>} */
 const specialExecValues = { 1: 100, 2: 100, 3: 50, 4: 50, 5: 100 };
@@ -41,11 +45,6 @@ const specialExecValues = { 1: 100, 2: 100, 3: 50, 4: 50, 5: 100 };
 const specialExecNames = { 1: '', 2: '', 3: '', 4: '', 5: '' };
 
 // Map SpecialExecutor numbers (2..5) to Right-Middle Encoders (13..16)
-// SpecialExecutor 1 -> Main Fader (9)
-// SpecialExecutor 3 -> Encoder 13
-// SpecialExecutor 4 -> Encoder 14
-// SpecialExecutor 2 -> Encoder 15
-// SpecialExecutor 5 -> Encoder 16
 /** @type {Record<number, number>} */
 const SPECIAL_EXEC_TO_ENCODER = {
     3: 13,
@@ -77,8 +76,6 @@ ma3.on('osc', () => {
     }
 });
 
-// Allow startup feedback time to arrive. If it does not, perform one recovery
-// attempt and report an error only if feedback is still absent three seconds later.
 (async () => {
     await new Promise(resolve => setTimeout(resolve, 2500));
     await ma3Initialization;
@@ -114,8 +111,31 @@ let instantSelectionMade = false;
 /** @type {number | null} */
 let noMoveSelectionCandidate = null;
 
-let grandMasterVal = 100;
-let speedMaster1Val = 50;
+// Track live values for #201-#208 faders and #401-#408 executor knobs
+/** @type {Record<number, number>} */
+const execFaderValues = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0 };
+/** @type {Record<number, number>} */
+const execKnobValues = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0 };
+
+// Track LED state, Key assignment, and Selectable status per executor
+/** @type {Record<number, 'off' | 'on' | 'blink'>} */
+const execLedStates = {};
+/** @type {Record<number, string>} */
+const execKeyFunctions = {};
+/** @type {Record<number, boolean>} */
+const execSelectable = {};
+
+// Track momentary Black / Flash overrides per channel (1..8)
+/** @type {Record<number, 'black' | 'flash' | null>} */
+const channelOverrideMode = { 1: null, 2: null, 3: null, 4: null, 5: null, 6: null, 7: null, 8: null };
+
+// Helper to safely select an executor only if it is selectable (e.g. Sequence, not Group Master)
+function trySelectExec(execNum) {
+    // if (execSelectable[execNum] === false) {
+    //     return;
+    // }
+    ma3.selectExec(execNum);
+}
 
 function getUiState() {
     return {
@@ -137,7 +157,15 @@ function getUiState() {
         },
         maShift: isMaShift,
         virtual: xt.virtual,
-        faders: Object.fromEntries(Object.entries(xt.faders).map(([i, f]) => [i, { value: f.getValue(), touched: f.isTouched() }])),
+        faders: Object.fromEntries(Object.entries(xt.faders).map(([i, f]) => {
+            const ch = Number(i);
+            let val = f.getValue();
+            if (ch >= 1 && ch <= 8) {
+                if (channelOverrideMode[ch] === 'black') val = 0;
+                else if (channelOverrideMode[ch] === 'flash') val = 127;
+            }
+            return [i, { value: val, touched: f.isTouched() }];
+        })),
         encoders: Object.fromEntries(Object.entries(xt.encoders).map(([i, e]) => [i, { value: e.currentLedValue, mode: e.currentLedMode, led: e.button.ledMode, pressed: e.button.state }])),
         buttons: Object.fromEntries(Object.entries(xt.chButtons).flatMap(([ch, row]) => Object.entries(row).map(([idx, b]) => [`${ch}-${idx}`, { led: b.ledMode, pressed: b.state }]))),
         special: Object.fromEntries(Object.entries(xt.special).map(([i, b]) => [i, { led: b.ledMode, pressed: b.state }]))
@@ -243,17 +271,38 @@ const webServer = http.createServer((req, res) => {
 const webPort = Number(process.env.WEB_PORT || 3000);
 webServer.listen(webPort, '0.0.0.0', () => console.log(`[Web UI] http://localhost:${webPort}`));
 
-// Track live values for #401-#408 executor knobs so relative turns match MA3 state
-/** @type {Record<number, number>} */
-const execKnobValues = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0 };
-
-// Track LED state per executor so releasing a button restores its true state
-/** @type {Record<number, 'off' | 'on' | 'blink'>} */
-const execLedStates = {};
-
 // Row mapping: #1=10X (Bottom), #2=20X, #3=30X, #4=40X (Top)
 const ROW_OFFSET = { 1: 100, 2: 200, 3: 300, 4: 400 };
 const ROW_FROM_PREFIX = { 1: 1, 2: 2, 3: 3, 4: 4 };
+
+// Apply or release momentary Black (0%) / Flash (100%) visual override on a channel
+function handleExecButtonOverride(ch, execNum, pressed) {
+    const keyFunc = execKeyFunctions[execNum] || '';
+    if (keyFunc !== 'Black' && keyFunc !== 'Flash' && keyFunc !== 'Swap') return;
+
+    if (pressed) {
+        if (keyFunc === 'Black') {
+            channelOverrideMode[ch] = 'black';
+            xt.encoders[ch].setLedValue(0);
+            if (MOVE_MOTOR_FADER_ON_BLACK && !xt.faders[ch].isTouched()) {
+                xt.faders[ch].setValue(0);
+            }
+        } else {
+            channelOverrideMode[ch] = 'flash';
+            xt.encoders[ch].setLedValue(100);
+            if (MOVE_MOTOR_FADER_ON_BLACK && !xt.faders[ch].isTouched()) {
+                xt.faders[ch].setValue(127);
+            }
+        }
+    } else {
+        channelOverrideMode[ch] = null;
+        xt.encoders[ch].setLedValue(Math.max(0, Math.min(100, execKnobValues[ch] || 0)));
+        if (MOVE_MOTOR_FADER_ON_BLACK && !xt.faders[ch].isTouched()) {
+            const restoredMidi = Math.round(((execFaderValues[ch] || 0) / 100) * 127);
+            xt.faders[ch].setValue(restoredMidi);
+        }
+    }
+}
 
 console.log('=== MA3 X-TOUCH BRIDGE ACTIVE ===');
 
@@ -261,7 +310,7 @@ console.log('=== MA3 X-TOUCH BRIDGE ACTIVE ===');
 // 1. LEFT AREA: 8 EXECUTOR CHANNELS
 // ==========================================
 for (let ch = 1; ch <= 8; ch++) {
-    
+
     // --- A. Motor Faders (#201 - #208) ---
     const fader = xt.faders[ch];
     const exec200 = 200 + ch;
@@ -274,6 +323,7 @@ for (let ch = 1; ch <= 8; ch++) {
         }
 
         const percent = (midiVal / 127) * 100;
+        execFaderValues[ch] = percent;
         ma3.send(`/Page${currentPage}/Fader${exec200}`, percent);
     });
 
@@ -284,28 +334,25 @@ for (let ch = 1; ch <= 8; ch++) {
             activeFaderTouches.add(exec200);
 
             if (touchToSelect === 'instant' && !instantSelectionMade) {
-                ma3.cmd(`Select ${exec200}`);
+                trySelectExec(exec200);
                 instantSelectionMade = true;
             }
             if (touchToSelect === 'MA+' && isMaShift && !instantSelectionMade) {
-                ma3.cmd(`Select ${exec200}`);
+                trySelectExec(exec200);
                 instantSelectionMade = true;
             }
             return;
         }
 
         if (touchToSelect === 'no_move' && !movedWhileTouched) {
-            // The last eligible fader released in this overlapping touch group wins.
             noMoveSelectionCandidate = exec200;
         }
         movedWhileTouched = false;
         activeFaderTouches.delete(exec200);
 
-        // In no_move mode, wait for every currently touched fader to release
-        // so only one executor is selected for the whole group of touches.
         if (activeFaderTouches.size === 0) {
             if (touchToSelect === 'no_move' && noMoveSelectionCandidate !== null) {
-                ma3.cmd(`Select ${noMoveSelectionCandidate}`);
+                trySelectExec(noMoveSelectionCandidate);
             }
             noMoveSelectionCandidate = null;
             instantSelectionMade = false;
@@ -320,15 +367,20 @@ for (let ch = 1; ch <= 8; ch++) {
     enc.on('turn', (dir) => {
         const step = isMaShift ? dir * 5 : dir * 2;
         execKnobValues[ch] = Math.max(0, Math.min(100, (execKnobValues[ch] || 0) + step));
-        
-        // Update both Fader and Encoder endpoints for #40X compatibility
+
         ma3.send(`/Page${currentPage}/Fader${exec400}`, execKnobValues[ch]);
         ma3.send(`/Page${currentPage}/Encoder${exec400}`, dir);
     });
 
     // Encoder Push Button (#40X Key)
-    enc.button.on('raw_down', () => ma3.pressExecKey(currentPage, exec400, true));
-    enc.button.on('raw_up', () => ma3.pressExecKey(currentPage, exec400, false));
+    enc.button.on('raw_down', () => {
+        ma3.pressExecKey(currentPage, exec400, true);
+        handleExecButtonOverride(ch, exec400, true);
+    });
+    enc.button.on('raw_up', () => {
+        ma3.pressExecKey(currentPage, exec400, false);
+        handleExecButtonOverride(ch, exec400, false);
+    });
 
     // --- C. 4 Flash/Exec Buttons per Channel (#40X, #30X, #20X, #10X) ---
     for (let btnIdx = 1; btnIdx <= 4; btnIdx++) {
@@ -337,12 +389,15 @@ for (let ch = 1; ch <= 8; ch++) {
 
         button.on('raw_down', () => {
             ma3.pressExecKey(currentPage, execNum, true);
-            button.setLed('on');
+            handleExecButtonOverride(ch, execNum, true);
+            if (execKeyFunctions[execNum] !== 'Empty') {
+                button.setLed('on');
+            }
         });
 
         button.on('raw_up', () => {
             ma3.pressExecKey(currentPage, execNum, false);
-            // Restore actual MA3 playback state LED when finger releases
+            handleExecButtonOverride(ch, execNum, false);
             button.setLed(execLedStates[execNum] || 'off');
         });
     }
@@ -440,7 +495,7 @@ xt.special[3].on('single', () => ma3.cmd(isMaShift ? 'Next Step' : 'Next'));
 xt.special[3].on('hold', () => ma3.cmd('Next Page'));
 
 // #4 - Oops
-xt.special[4].on('single', () => {if(isMaShift) {ma3.cmd('Oops')} else {ma3.pressHardkey("ESC")}});
+xt.special[4].on('single', () => { if (isMaShift) { ma3.cmd('Oops'); } else { ma3.pressHardkey("ESC"); } });
 xt.special[4].on('hold', () => ma3.cmd('Menu "OopsOverlay"'));
 
 // #5 - STORE
@@ -448,7 +503,7 @@ xt.special[5].on('single', () => ma3.pressHardkey(isMaShift ? 'UPDATE' : 'STORE'
 xt.special[5].on('hold', () => ma3.cmd('Menu "StoreOverlay"'));
 
 // #6 - CLEAR
-xt.special[6].on('single', () => {if(isMaShift) {ma3.pressHardkey("ESC")} else {ma3.cmd('ClearActive')}});
+xt.special[6].on('single', () => { if (isMaShift) { ma3.pressHardkey("ESC"); } else { ma3.cmd('ClearActive'); } });
 xt.special[6].on('double', () => ma3.cmd('ClearActive'));
 xt.special[6].on('triple', () => ma3.cmd('ClearAll'));
 xt.special[6].on('hold', () => ma3.cmd('ClearAll'));
@@ -482,7 +537,8 @@ ma3.on('exec_fader', (execNum, value) => {
     // Row 200 -> Motor Faders 1-8
     if (execNum >= 201 && execNum <= 208) {
         const ch = execNum - 200;
-        if (!xt.faders[ch].isTouched()) {
+        execFaderValues[ch] = value;
+        if (!xt.faders[ch].isTouched() && !channelOverrideMode[ch]) {
             xt.faders[ch].setValue(midiVal);
         }
     }
@@ -490,7 +546,9 @@ ma3.on('exec_fader', (execNum, value) => {
     else if (execNum >= 401 && execNum <= 408) {
         const ch = execNum - 400;
         execKnobValues[ch] = value;
-        xt.encoders[ch].setLedValue(Math.max(0, Math.min(100, value)));
+        if (!channelOverrideMode[ch]) {
+            xt.encoders[ch].setLedValue(Math.max(0, Math.min(100, value)));
+        }
     }
 });
 
@@ -506,6 +564,15 @@ ma3.on('exec_led', (execNum, state) => {
         execLedStates[execNum] = mode;
         xt.chButtons[ch][btnIdx].setLed(mode);
     }
+});
+
+// D2. Track per-slot Key Function & Selectable Flag
+ma3.on('exec_key', (execNum, keyFunc) => {
+    execKeyFunctions[execNum] = keyFunc;
+});
+
+ma3.on('exec_selectable', (execNum, canSelect) => {
+    execSelectable[execNum] = canSelect;
 });
 
 // E. Real-Time Special Executor Feedback (1 -> Main Fader 9; 2,3,4,5 -> Encoders 15,13,14,16)
